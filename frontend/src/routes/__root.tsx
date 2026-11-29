@@ -7,6 +7,15 @@ import { ThemeProvider } from 'next-themes'
 import appCss from '../styles.css?url'
 
 const THEME_INIT_SCRIPT = `(function(){try{var s=window.localStorage.getItem('theme');var p=window.matchMedia('(prefers-color-scheme: dark)').matches?'dark':'light';var t=s==='light'||s==='dark'?s:p;document.documentElement.classList.add(t);document.documentElement.style.colorScheme=t}catch(e){}})();`
+const OPENPANEL_ORIGIN = 'https://openpanel.tanmayep.dev'
+const OPENPANEL_CLIENT_ID = '6edbcc1c-8742-4ea6-9312-18b529415fea'
+const OPENPANEL_INIT_SCRIPT = `window.op=window.op||function(){var n=[];return new Proxy(function(){arguments.length&&n.push([].slice.call(arguments))},{get:function(t,r){return"q"===r?n:function(){n.push([r].concat([].slice.call(arguments)))}},has:function(t,r){return"q"===r}})}();window.op('init',${JSON.stringify({
+  apiUrl: `${OPENPANEL_ORIGIN}/api`,
+  clientId: OPENPANEL_CLIENT_ID,
+  trackScreenViews: true,
+  trackOutgoingLinks: true,
+  trackAttributes: true,
+})});`
 const SITE_DESCRIPTION =
   'Drafthouse is a focused collaborative Markdown editor with live cursors, secure sharing, and resilient team document sync.'
 
@@ -49,6 +58,12 @@ function RootLayout() {
       <head>
         <script dangerouslySetInnerHTML={{ __html: THEME_INIT_SCRIPT }} />
         <HeadContent />
+        {OPENPANEL_CLIENT_ID && (
+          <>
+            <script dangerouslySetInnerHTML={{ __html: OPENPANEL_INIT_SCRIPT }} />
+            <script src={`${OPENPANEL_ORIGIN}/op1.js`} defer async />
+          </>
+        )}
       </head>
       <body className="font-sans antialiased">
         <ThemeProvider attribute="class" defaultTheme="system" enableSystem disableTransitionOnChange>

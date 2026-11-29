@@ -4,3 +4,4 @@ frontend/.vinxi
 frontend/.output
 frontend/tsconfig.tsbuildinfo
 openapi.json
+.DS_Store
