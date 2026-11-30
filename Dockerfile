@@ -1,50 +1,47 @@
-# Compile on the target architecture.
-FROM lukemathwalker/cargo-chef:latest-rust-1-alpine AS chef
+# syntax=docker/dockerfile:1
 
-ARG TARGETARCH
+# Compiles natively on the target architecture: the Alpine Rust toolchain's
+# host triple is already <arch>-unknown-linux-musl, so no --target is needed.
+FROM lukemathwalker/cargo-chef:0.1.78-rust-1.100-alpine3.24 AS chef
 
 RUN apk add --no-cache build-base musl-dev pkgconf ca-certificates
 
 WORKDIR /app
 
-RUN case "$TARGETARCH" in \
-        amd64) rustup target add x86_64-unknown-linux-musl ;; \
-        arm64) rustup target add aarch64-unknown-linux-musl ;; \
-        *) echo "Unsupported TARGETARCH: $TARGETARCH" >&2; exit 1 ;; \
-    esac
+# Only the inputs Cargo needs. Docs, migrations, infra, compose files etc.
+# never reach the Rust stages, so editing them cannot invalidate a compile.
+FROM chef AS sources
 
-FROM chef AS planner
+COPY Cargo.toml Cargo.lock ./
+COPY ingress ingress
+COPY crates crates
+COPY dal dal
+COPY nanoservices nanoservices
 
-COPY . .
+FROM sources AS planner
 
 RUN cargo chef prepare --recipe-path recipe.json
 
+# Rebuilt only when dependencies or the workspace layout change.
 FROM chef AS cacher
 
 COPY --from=planner /app/recipe.json recipe.json
 
-RUN case "$TARGETARCH" in \
-        amd64) export RUST_TARGET=x86_64-unknown-linux-musl ;; \
-        arm64) export RUST_TARGET=aarch64-unknown-linux-musl ;; \
-        *) echo "Unsupported TARGETARCH: $TARGETARCH" >&2; exit 1 ;; \
-    esac \
-    && cargo chef cook --release --target "$RUST_TARGET" --recipe-path recipe.json
+RUN --mount=type=cache,id=cargo-registry,target=/usr/local/cargo/registry \
+    --mount=type=cache,id=cargo-git,target=/usr/local/cargo/git \
+    cargo chef cook --release --recipe-path recipe.json \
+        -p ingress -p migrate-pg -p migrate-scylla
 
-FROM chef AS builder
+FROM sources AS builder
 
-COPY . .
 COPY --from=cacher /app/target target
 
-RUN case "$TARGETARCH" in \
-        amd64) export RUST_TARGET=x86_64-unknown-linux-musl ;; \
-        arm64) export RUST_TARGET=aarch64-unknown-linux-musl ;; \
-        *) echo "Unsupported TARGETARCH: $TARGETARCH" >&2; exit 1 ;; \
-    esac \
-    && cargo build --release --target "$RUST_TARGET" \
-        -p ingress -p migrate-pg -p migrate-scylla \
-    && install -D "target/$RUST_TARGET/release/ingress" /out/app/ingress \
-    && install -D "target/$RUST_TARGET/release/migrate-pg" /out/app/migrate-pg \
-    && install -D "target/$RUST_TARGET/release/migrate-scylla" /out/app/migrate-scylla
+RUN --mount=type=cache,id=cargo-registry,target=/usr/local/cargo/registry \
+    --mount=type=cache,id=cargo-git,target=/usr/local/cargo/git \
+    cargo build --release -p ingress -p migrate-pg -p migrate-scylla \
+    && install -D target/release/ingress /out/app/ingress \
+    && install -D target/release/migrate-pg /out/app/migrate-pg \
+    && install -D target/release/migrate-scylla /out/app/migrate-scylla
 
 FROM alpine:3.19
 
@@ -52,9 +49,7 @@ RUN apk add --no-cache ca-certificates
 
 WORKDIR /app
 
-COPY --from=builder /out/app/ingress /app/ingress
-COPY --from=builder /out/app/migrate-pg /app/migrate-pg
-COPY --from=builder /out/app/migrate-scylla /app/migrate-scylla
 COPY migrations /app/migrations
+COPY --from=builder /out/app/ /app/
 
 ENTRYPOINT ["/app/ingress"]
