@@ -9,3 +9,10 @@ crate::define_dal_transactions!(
     DeleteSnapshot => delete_snapshot(doc_id: uuid::Uuid, generation: i64) -> (),
     PurgeCollabData => purge_collab_data(doc_id: uuid::Uuid) -> ()
 );
+
+pub trait WriteOpsBatch: WriteOp {
+    fn write_ops_batch(
+        &self,
+        ops: Vec<NewCollabOp>,
+    ) -> impl std::future::Future<Output = Result<(), utils::errors::NanoServiceError>> + Send;
+}

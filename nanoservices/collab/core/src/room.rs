@@ -10,9 +10,16 @@ use std::{
         atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering},
     },
 };
-use tokio::sync::{Mutex as AsyncMutex, Notify, OnceCell, broadcast};
+use tokio::sync::{Mutex as AsyncMutex, Notify, OnceCell, broadcast, oneshot};
+use utils::errors::NanoServiceError;
 use uuid::Uuid;
 use yrs::Doc;
+
+pub struct PendingWalOp {
+    pub client_id: Uuid,
+    pub update_bytes: Vec<u8>,
+    pub reply: oneshot::Sender<Result<Option<crate::updates::AcceptedUpdate>, NanoServiceError>>,
+}
 
 pub const MAX_EDITORS: usize = 100;
 pub const MAX_DOC_BYTES: usize = 1_048_576; // 1 MB
@@ -77,6 +84,7 @@ pub struct DocRoom {
     awareness: Mutex<RoomAwareness>,
     initialization: OnceCell<()>,
     update_gate: AsyncMutex<()>,
+    wal_queue: Mutex<Vec<PendingWalOp>>,
     /// Set when the document is deleted; the room must accept no further
     /// durable writes so purged storage cannot be repopulated.
     closed: AtomicBool,
@@ -114,6 +122,7 @@ impl DocRoom {
             awareness: Mutex::new(RoomAwareness::default()),
             initialization: OnceCell::new(),
             update_gate: AsyncMutex::new(()),
+            wal_queue: Mutex::new(Vec::new()),
             closed: AtomicBool::new(false),
             estimated_doc_bytes: AtomicUsize::new(ESTIMATE_UNKNOWN),
             projection_dirty: AtomicBool::new(false),
@@ -198,6 +207,30 @@ impl DocRoom {
     {
         let _guard = self.update_gate.lock().await;
         update().await
+    }
+
+    pub fn push_pending_wal_op(&self, op: PendingWalOp) {
+        self.wal_queue
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(op);
+    }
+
+    pub fn drain_pending_wal_ops(&self, max_batch: usize) -> Vec<PendingWalOp> {
+        let mut queue = self
+            .wal_queue
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let take = queue.len().min(max_batch);
+        queue.drain(..take).collect()
+    }
+
+    pub fn has_pending_wal_ops(&self) -> bool {
+        !self
+            .wal_queue
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_empty()
     }
 
     /// Returns true if the connection was accepted (under the 100-editor cap).

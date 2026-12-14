@@ -1,11 +1,12 @@
 use super::ScyllaDescriptor;
 use crate::collab_txs::{
     DeleteSnapshot, PurgeCollabData, ReadAllSnapshots, ReadLatestSnapshot, ReadOpsAfter, WriteOp,
-    WriteSnapshot,
+    WriteOpsBatch, WriteSnapshot,
 };
 use chrono::{DateTime, Utc};
 use dal_tx_impl::impl_transaction;
 use kernel::{CollabOp, CollabSnapshot, NewCollabOp, NewCollabSnapshot};
+use scylla::batch::{Batch, BatchType};
 use scylla::frame::value::CqlTimestamp;
 use scylla::prepared_statement::PreparedStatement;
 use std::collections::HashMap;
@@ -80,6 +81,47 @@ async fn write_op(&self, new_op: NewCollabOp) -> Result<(), NanoServiceError> {
         .await
         .map_err(|e| scylla_err("Failed to write op", e))?;
     Ok(())
+}
+
+impl WriteOpsBatch for ScyllaDescriptor {
+    async fn write_ops_batch(&self, ops: Vec<NewCollabOp>) -> Result<(), NanoServiceError> {
+        if ops.is_empty() {
+            return Ok(());
+        }
+        if ops.len() == 1 {
+            if let Some(op) = ops.into_iter().next() {
+                return self.write_op(op).await;
+            }
+            return Ok(());
+        }
+
+        let stmt = get_prepared(self, "write_op", |ks| {
+            format!(
+                "INSERT INTO {ks}.ops_v2 (doc_id, sequence, op_id, client_id, data, created_at) VALUES (?, ?, ?, ?, ?, ?)"
+            )
+        })
+        .await?;
+
+        let mut batch = Batch::new(BatchType::Unlogged);
+        let mut values = Vec::with_capacity(ops.len());
+        for op in ops {
+            batch.append_statement(stmt.clone());
+            values.push((
+                op.doc_id,
+                op.sequence,
+                op.op_id,
+                op.client_id,
+                op.data,
+                CqlTimestamp(op.created_at.timestamp_millis()),
+            ));
+        }
+
+        self.session
+            .batch(&batch, values)
+            .await
+            .map_err(|e| scylla_err("Failed to write op batch", e))?;
+        Ok(())
+    }
 }
 
 #[impl_transaction(ScyllaDescriptor, ReadOpsAfter, read_ops_after)]

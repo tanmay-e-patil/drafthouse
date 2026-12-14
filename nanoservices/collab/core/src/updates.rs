@@ -1,14 +1,17 @@
 use chrono::Utc;
-use dal::{ProjectDocumentContent, WriteOp};
+use dal::{ProjectDocumentContent, WriteOp, WriteOpsBatch};
 use kernel::NewCollabOp;
+use tokio::sync::oneshot;
 use utils::errors::{NanoServiceError, NanoServiceErrorStatus};
 use uuid::Uuid;
 use yrs::{Doc, GetString, ReadTxn, StateVector, Transact, Update, updates::decoder::Decode};
 
 use crate::{
-    room::{DocRoom, ESTIMATE_UNKNOWN, MAX_DOC_BYTES},
+    room::{DocRoom, ESTIMATE_UNKNOWN, MAX_DOC_BYTES, PendingWalOp},
     sync_protocol::apply_update_safe,
 };
+
+const MAX_WAL_BATCH_OPS: usize = 64;
 
 const SIZE_ESTIMATE_HEADROOM: usize = 64;
 
@@ -60,6 +63,180 @@ fn check_size_within_limit(room: &DocRoom, update_bytes: &[u8]) -> Option<bool> 
         Some(true)
     } else {
         Some(false)
+    }
+}
+
+/// Durably accept one collaboration update using leader-follower single-partition
+/// WAL group commit. Concurrent editors in the same room coalesce into a single
+/// ScyllaDB unlogged batch and a single Yrs write transaction while preserving
+/// strict WAL-before-memory durability.
+pub async fn accept_update_batched<W>(
+    wal: &W,
+    doc_id: Uuid,
+    client_id: Uuid,
+    room: &DocRoom,
+    update_bytes: &[u8],
+) -> Result<Option<AcceptedUpdate>, NanoServiceError>
+where
+    W: WriteOpsBatch,
+{
+    if Update::decode_v1(update_bytes).is_err() {
+        return Ok(None);
+    }
+
+    let (tx, mut rx) = oneshot::channel();
+    room.push_pending_wal_op(PendingWalOp {
+        client_id,
+        update_bytes: update_bytes.to_vec(),
+        reply: tx,
+    });
+
+    // Leader-follower: either our op was already drained by an active leader,
+    // or we become the leader and flush the current batch under `update_gate`.
+    let mut early_result = None;
+    room.serialize_update(|| async {
+        while room.has_pending_wal_ops() {
+            if let Ok(res) = rx.try_recv() {
+                early_result = Some(res);
+                return;
+            }
+            let batch = room.drain_pending_wal_ops(MAX_WAL_BATCH_OPS);
+            if batch.is_empty() {
+                break;
+            }
+            flush_wal_batch(wal, doc_id, room, batch).await;
+            if let Ok(res) = rx.try_recv() {
+                early_result = Some(res);
+                return;
+            }
+        }
+    })
+    .await;
+
+    if let Some(res) = early_result {
+        return res;
+    }
+
+    match rx.await {
+        Ok(res) => res,
+        Err(_) => Err(NanoServiceError::new(
+            "WAL batch coordinator dropped reply",
+            NanoServiceErrorStatus::InternalServerError,
+        )),
+    }
+}
+
+async fn flush_wal_batch<W>(wal: &W, doc_id: Uuid, room: &DocRoom, batch: Vec<PendingWalOp>)
+where
+    W: WriteOpsBatch,
+{
+    if room.is_closed() {
+        for op in batch {
+            drop(op.reply.send(Err(NanoServiceError::new(
+                "Document deleted; update rejected",
+                NanoServiceErrorStatus::NotFound,
+            ))));
+        }
+        return;
+    }
+
+    let now = Utc::now();
+    let mut valid_ops = Vec::with_capacity(batch.len());
+    let mut wal_rows = Vec::with_capacity(batch.len());
+    let mut projected_extra = 0usize;
+
+    for op in batch {
+        let mut est = room.estimated_doc_bytes();
+        if est == ESTIMATE_UNKNOWN {
+            let Some(measured) = current_encoded_size(room) else {
+                drop(op.reply.send(Ok(None)));
+                continue;
+            };
+            room.set_estimated_doc_bytes(measured);
+            est = measured;
+        }
+        let upper_bound = est
+            .saturating_add(projected_extra)
+            .saturating_add(op.update_bytes.len())
+            .saturating_add(SIZE_ESTIMATE_HEADROOM);
+        if upper_bound > MAX_DOC_BYTES {
+            let Some(exact) = projected_document_size(room, &op.update_bytes) else {
+                drop(op.reply.send(Ok(None)));
+                continue;
+            };
+            if exact.saturating_add(projected_extra) > MAX_DOC_BYTES {
+                drop(op.reply.send(Err(NanoServiceError::new(
+                    "Document size limit exceeded; update rejected",
+                    NanoServiceErrorStatus::BadRequest,
+                ))));
+                continue;
+            }
+        }
+        let sequence = room.next_operation_sequence();
+        projected_extra = projected_extra.saturating_add(op.update_bytes.len());
+        wal_rows.push(NewCollabOp {
+            doc_id,
+            sequence,
+            op_id: Uuid::new_v4(),
+            client_id: op.client_id,
+            data: op.update_bytes.clone(),
+            created_at: now,
+        });
+        valid_ops.push((sequence, op));
+    }
+
+    if valid_ops.is_empty() {
+        return;
+    }
+
+    if let Err(err) = wal.write_ops_batch(wal_rows).await {
+        let msg = err.message.clone();
+        let status = err.status;
+        for (_, op) in valid_ops {
+            drop(op.reply.send(Err(NanoServiceError::new(msg.clone(), status))));
+        }
+        return;
+    }
+
+    // Apply all persisted updates in one Yrs write transaction.
+    let mut results = Vec::with_capacity(valid_ops.len());
+    {
+        let doc = room
+            .doc
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut txn = doc.transact_mut();
+        for (sequence, op) in valid_ops {
+            let applied = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let decoded = Update::decode_v1(&op.update_bytes).ok()?;
+                txn.apply_update(decoded).ok()
+            }))
+            .ok()
+            .flatten();
+            if applied.is_some() {
+                room.add_estimated_doc_bytes(op.update_bytes.len());
+                room.increment_ops();
+                results.push((
+                    op.reply,
+                    Ok(Some(AcceptedUpdate {
+                        sequence,
+                        data: op.update_bytes,
+                    })),
+                ));
+            } else {
+                results.push((
+                    op.reply,
+                    Err(NanoServiceError::new(
+                        "Failed to apply persisted collaboration update",
+                        NanoServiceErrorStatus::InternalServerError,
+                    )),
+                ));
+            }
+        }
+    }
+
+    for (reply, res) in results {
+        drop(reply.send(res));
     }
 }
 
@@ -203,6 +380,22 @@ mod tests {
                 ));
             }
             self.writes.lock().unwrap().push((op.sequence, op.data));
+            Ok(())
+        }
+    }
+
+    impl WriteOpsBatch for Wal {
+        async fn write_ops_batch(&self, ops: Vec<NewCollabOp>) -> Result<(), NanoServiceError> {
+            if self.fail {
+                return Err(NanoServiceError::new(
+                    "injected WAL batch failure",
+                    NanoServiceErrorStatus::InternalServerError,
+                ));
+            }
+            let mut writes = self.writes.lock().unwrap();
+            for op in ops {
+                writes.push((op.sequence, op.data));
+            }
             Ok(())
         }
     }
@@ -390,5 +583,51 @@ mod tests {
 
         assert_eq!(accepted.sequence, 1);
         assert_eq!(wal.writes.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn batched_updates_merge_concurrent_ops_and_rollback_on_wal_failure() {
+        let wal = Wal::default();
+        let room = DocRoom::new();
+        let doc_id = Uuid::new_v4();
+        let (first, second) = incremental_updates();
+
+        let (a, b) = tokio::join!(
+            accept_update_batched(&wal, doc_id, Uuid::new_v4(), &room, &first),
+            accept_update_batched(&wal, doc_id, Uuid::new_v4(), &room, &second),
+        );
+        assert!(a.unwrap().is_some());
+        assert!(b.unwrap().is_some());
+        assert_eq!(wal.writes.lock().unwrap().len(), 2);
+
+        let content = {
+            let doc = room
+                .doc
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            doc.get_or_insert_text("content")
+                .get_string(&doc.transact())
+        };
+        assert_eq!(content, "AB");
+
+        let failing_wal = Wal {
+            fail: true,
+            ..Default::default()
+        };
+        let failing_room = DocRoom::new();
+        assert!(
+            accept_update_batched(&failing_wal, doc_id, Uuid::new_v4(), &failing_room, &first)
+                .await
+                .is_err()
+        );
+        let unchanged = {
+            let doc = failing_room
+                .doc
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            doc.get_or_insert_text("content")
+                .get_string(&doc.transact())
+        };
+        assert_eq!(unchanged, "");
     }
 }

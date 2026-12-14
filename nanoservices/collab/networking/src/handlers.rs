@@ -3,12 +3,12 @@ use bytes::Bytes;
 use collab_core::room::{AwarenessPeer, DocRoom, MAX_MSG_BYTES, get_or_create_room};
 use collab_core::snapshot::{persist_snapshot, restore_room};
 use collab_core::{
-    CollabMessage, DocStore, accept_update_wal_only, decode_message, encode_full_sync_step2,
+    CollabMessage, DocStore, accept_update_batched, decode_message, encode_full_sync_step2,
     encode_sync_step1, encode_sync_step2, encode_update,
 };
 use dal::{
     DeleteSnapshot, GetDocumentById, GetDocumentContent, ProjectDocumentContent,
-    ReadLatestSnapshot, ScyllaDescriptor, WriteOp, WriteSnapshot,
+    ReadLatestSnapshot, ScyllaDescriptor, WriteOpsBatch, WriteSnapshot,
     postgres_txs::SqlxPostGresDescriptor,
 };
 use futures_util::StreamExt;
@@ -312,7 +312,14 @@ async fn handle_binary<D, P>(
     projection: &P,
 ) -> bool
 where
-    D: WriteOp + WriteSnapshot + ReadLatestSnapshot + DeleteSnapshot + Clone + Send + Sync + 'static,
+    D: WriteOpsBatch
+        + WriteSnapshot
+        + ReadLatestSnapshot
+        + DeleteSnapshot
+        + Clone
+        + Send
+        + Sync
+        + 'static,
     P: ProjectDocumentContent + Clone + Send + Sync + 'static,
 {
     match decode_message(data) {
@@ -328,8 +335,7 @@ where
             if meta.is_readonly {
                 return true;
             }
-            match accept_update_wal_only(dal, meta.doc_id, meta.client_id, room, &update_bytes)
-                .await
+            match accept_update_batched(dal, meta.doc_id, meta.client_id, room, &update_bytes).await
             {
                 Ok(Some(accepted)) => {
                     let broadcast_msg = Bytes::from(encode_update(&accepted.data));
