@@ -39,8 +39,7 @@ impl RootSpanBuilder for AppRootSpanBuilder {
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let env_filter =
-        EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
+    let env_filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
     tracing_subscriber::fmt()
         .json()
         .with_env_filter(env_filter)
@@ -59,7 +58,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .min_connections(5)
         .connect(&database_url)
         .await?;
-    tracing::info!(max_connections = pg_max_connections, "Connected to Postgres");
+    tracing::info!(
+        max_connections = pg_max_connections,
+        "Connected to Postgres"
+    );
 
     let pg_dal = web::Data::new(SqlxPostGresDescriptor { pool });
 

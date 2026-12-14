@@ -193,7 +193,10 @@ where
         let msg = err.message.clone();
         let status = err.status;
         for (_, op) in valid_ops {
-            drop(op.reply.send(Err(NanoServiceError::new(msg.clone(), status))));
+            drop(
+                op.reply
+                    .send(Err(NanoServiceError::new(msg.clone(), status))),
+            );
         }
         return;
     }

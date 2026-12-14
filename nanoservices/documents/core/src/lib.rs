@@ -190,7 +190,11 @@ where
     let title = request.title.as_ref().map(|t| t.trim().to_string());
     let updated = dal.update_document(id, title, request.is_public).await?;
 
-    publish_document_update_events(&updated, request.title.is_some(), request.is_public.is_some());
+    publish_document_update_events(
+        &updated,
+        request.title.is_some(),
+        request.is_public.is_some(),
+    );
 
     Ok(updated)
 }
