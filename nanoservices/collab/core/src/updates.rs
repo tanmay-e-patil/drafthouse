@@ -6,9 +6,11 @@ use uuid::Uuid;
 use yrs::{Doc, GetString, ReadTxn, StateVector, Transact, Update, updates::decoder::Decode};
 
 use crate::{
-    room::{DocRoom, MAX_DOC_BYTES},
+    room::{DocRoom, ESTIMATE_UNKNOWN, MAX_DOC_BYTES},
     sync_protocol::apply_update_safe,
 };
+
+const SIZE_ESTIMATE_HEADROOM: usize = 64;
 
 pub struct AcceptedUpdate {
     pub sequence: i64,
@@ -31,14 +33,40 @@ fn projected_document_size(room: &DocRoom, update_bytes: &[u8]) -> Option<usize>
     Some(size)
 }
 
-/// Durably accept one collaboration update under the room's ordering gate.
-///
-/// WAL persistence is authoritative and must succeed before the in-memory
-/// document changes. PostgreSQL plaintext is a revision-guarded projection;
-/// projection failure does not invalidate an update already durable in WAL.
-pub async fn accept_update<W, P>(
+fn current_encoded_size(room: &DocRoom) -> Option<usize> {
+    let doc = room.doc.read().ok()?;
+    Some(
+        doc.transact()
+            .encode_state_as_update_v1(&StateVector::default())
+            .len(),
+    )
+}
+
+fn check_size_within_limit(room: &DocRoom, update_bytes: &[u8]) -> Option<bool> {
+    let mut est = room.estimated_doc_bytes();
+    if est == ESTIMATE_UNKNOWN {
+        est = current_encoded_size(room)?;
+        room.set_estimated_doc_bytes(est);
+    }
+    let upper_bound = est
+        .saturating_add(update_bytes.len())
+        .saturating_add(SIZE_ESTIMATE_HEADROOM);
+    if upper_bound <= MAX_DOC_BYTES {
+        return Some(true);
+    }
+    let exact = projected_document_size(room, update_bytes)?;
+    if exact <= MAX_DOC_BYTES {
+        room.set_estimated_doc_bytes(exact);
+        Some(true)
+    } else {
+        Some(false)
+    }
+}
+
+/// Durably accept one collaboration update into WAL and in-memory Yrs state
+/// under the room's ordering gate, without blocking on PostgreSQL projection.
+pub async fn accept_update_wal_only<W>(
     wal: &W,
-    projection: &P,
     doc_id: Uuid,
     client_id: Uuid,
     room: &DocRoom,
@@ -46,11 +74,10 @@ pub async fn accept_update<W, P>(
 ) -> Result<Option<AcceptedUpdate>, NanoServiceError>
 where
     W: WriteOp,
-    P: ProjectDocumentContent,
 {
-    if Update::decode_v1(update_bytes).is_err() {
+    let Ok(decoded_update) = Update::decode_v1(update_bytes) else {
         return Ok(None);
-    }
+    };
 
     room.serialize_update(|| async {
         if room.is_closed() {
@@ -60,10 +87,10 @@ where
             ));
         }
 
-        let Some(projected_size) = projected_document_size(room, update_bytes) else {
+        let Some(within_limit) = check_size_within_limit(room, update_bytes) else {
             return Ok(None);
         };
-        if projected_size > MAX_DOC_BYTES {
+        if !within_limit {
             return Err(NanoServiceError::new(
                 "Document size limit exceeded; update rejected",
                 NanoServiceErrorStatus::BadRequest,
@@ -81,39 +108,76 @@ where
         })
         .await?;
 
-        let data = apply_update_safe(
-            &room
-                .doc
-                .read()
-                .unwrap_or_else(std::sync::PoisonError::into_inner),
-            update_bytes,
-        )
-        .ok_or_else(|| {
-            NanoServiceError::new(
-                "Failed to apply persisted collaboration update",
-                NanoServiceErrorStatus::InternalServerError,
-            )
-        })?;
-
-        let content = {
+        let applied = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let doc = room
                 .doc
                 .read()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            doc.get_or_insert_text("content")
-                .get_string(&doc.transact())
-        };
-        if let Err(error) = projection
-            .project_document_content(doc_id, content, sequence)
-            .await
-        {
-            tracing::warn!(doc_id = %doc_id, sequence, %error, "content projection failed");
+            let mut txn = doc.transact_mut();
+            txn.apply_update(decoded_update).ok()
+        }))
+        .ok()
+        .flatten();
+        if applied.is_none() {
+            return Err(NanoServiceError::new(
+                "Failed to apply persisted collaboration update",
+                NanoServiceErrorStatus::InternalServerError,
+            ));
         }
 
+        room.add_estimated_doc_bytes(update_bytes.len());
         room.increment_ops();
-        Ok(Some(AcceptedUpdate { sequence, data }))
+        Ok(Some(AcceptedUpdate {
+            sequence,
+            data: update_bytes.to_vec(),
+        }))
     })
     .await
+}
+
+/// Durably accept one collaboration update under the room's ordering gate.
+///
+/// WAL persistence is authoritative and must succeed before the in-memory
+/// document changes. PostgreSQL plaintext is a revision-guarded projection;
+/// projection failure does not invalidate an update already durable in WAL.
+pub async fn accept_update<W, P>(
+    wal: &W,
+    projection: &P,
+    doc_id: Uuid,
+    client_id: Uuid,
+    room: &DocRoom,
+    update_bytes: &[u8],
+) -> Result<Option<AcceptedUpdate>, NanoServiceError>
+where
+    W: WriteOp,
+    P: ProjectDocumentContent,
+{
+    let Some(accepted) = accept_update_wal_only(wal, doc_id, client_id, room, update_bytes).await?
+    else {
+        return Ok(None);
+    };
+
+    let content = {
+        let doc = room
+            .doc
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        doc.get_or_insert_text("content")
+            .get_string(&doc.transact())
+    };
+    if let Err(error) = projection
+        .project_document_content(doc_id, content, accepted.sequence)
+        .await
+    {
+        tracing::warn!(
+            doc_id = %doc_id,
+            sequence = accepted.sequence,
+            %error,
+            "content projection failed"
+        );
+    }
+
+    Ok(Some(accepted))
 }
 
 #[cfg(test)]

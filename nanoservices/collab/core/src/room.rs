@@ -10,7 +10,7 @@ use std::{
         atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering},
     },
 };
-use tokio::sync::{Mutex as AsyncMutex, OnceCell, broadcast};
+use tokio::sync::{Mutex as AsyncMutex, Notify, OnceCell, broadcast};
 use uuid::Uuid;
 use yrs::Doc;
 
@@ -24,6 +24,7 @@ pub const EVICTION_SWEEP_SECS: u64 = 60;
 pub const SNAPSHOT_RING_SIZE: i32 = 5;
 
 const BROADCAST_CAPACITY: usize = 256;
+pub const ESTIMATE_UNKNOWN: usize = usize::MAX;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AwarenessPeer {
@@ -79,6 +80,12 @@ pub struct DocRoom {
     /// Set when the document is deleted; the room must accept no further
     /// durable writes so purged storage cannot be repopulated.
     closed: AtomicBool,
+    /// Conservative upper bound on encoded V1 state size (`ESTIMATE_UNKNOWN` until measured).
+    estimated_doc_bytes: AtomicUsize,
+    /// Coalescing background Postgres projection state.
+    projection_dirty: AtomicBool,
+    projection_worker_started: AtomicBool,
+    projection_notify: Arc<Notify>,
     /// Broadcast channel: all WS sessions in this room subscribe.
     pub tx: broadcast::Sender<Bytes>,
     /// Authorization changes are separate from protocol payloads so sessions
@@ -108,6 +115,10 @@ impl DocRoom {
             initialization: OnceCell::new(),
             update_gate: AsyncMutex::new(()),
             closed: AtomicBool::new(false),
+            estimated_doc_bytes: AtomicUsize::new(ESTIMATE_UNKNOWN),
+            projection_dirty: AtomicBool::new(false),
+            projection_worker_started: AtomicBool::new(false),
+            projection_notify: Arc::new(Notify::new()),
             tx,
             access_tx,
         }
@@ -132,6 +143,41 @@ impl DocRoom {
 
     pub fn is_closed(&self) -> bool {
         self.closed.load(Ordering::SeqCst)
+    }
+
+    pub fn estimated_doc_bytes(&self) -> usize {
+        self.estimated_doc_bytes.load(Ordering::Relaxed)
+    }
+
+    pub fn set_estimated_doc_bytes(&self, bytes: usize) {
+        self.estimated_doc_bytes.store(bytes, Ordering::Relaxed);
+    }
+
+    pub fn add_estimated_doc_bytes(&self, delta: usize) {
+        let current = self.estimated_doc_bytes.load(Ordering::Relaxed);
+        if current != ESTIMATE_UNKNOWN {
+            self.estimated_doc_bytes
+                .store(current.saturating_add(delta), Ordering::Relaxed);
+        }
+    }
+
+    pub fn mark_projection_dirty(&self) {
+        self.projection_dirty.store(true, Ordering::Release);
+        self.projection_notify.notify_one();
+    }
+
+    pub fn take_projection_dirty(&self) -> bool {
+        self.projection_dirty.swap(false, Ordering::AcqRel)
+    }
+
+    pub fn try_start_projection_worker(&self) -> bool {
+        self.projection_worker_started
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+    }
+
+    pub fn projection_notify(&self) -> &Arc<Notify> {
+        &self.projection_notify
     }
 
     pub async fn ensure_initialized<E, F, Fut>(&self, initialize: F) -> Result<(), E>
@@ -392,6 +438,9 @@ pub fn awareness_last_active_to_datetime(last_active_ms: i64) -> Option<DateTime
 pub type DocStore = DashMap<Uuid, Arc<DocRoom>>;
 
 pub fn get_or_create_room(store: &DocStore, doc_id: Uuid) -> Arc<DocRoom> {
+    if let Some(existing) = store.get(&doc_id) {
+        return Arc::clone(existing.value());
+    }
     store
         .entry(doc_id)
         .or_insert_with(|| {
