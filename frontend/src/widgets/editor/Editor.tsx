@@ -28,12 +28,14 @@ interface EditorProps {
   readOnly?: boolean;
 }
 
+const markdownRenderer = new MarkdownIt({
+  html: false,
+  linkify: true,
+  typographer: true,
+});
+
 function sanitizeMarkdownPreview(markdown: string) {
-  return new MarkdownIt({
-    html: false,
-    linkify: true,
-    typographer: true,
-  }).render(markdown);
+  return markdownRenderer.render(markdown);
 }
 
 function dispatchEditorAction(view: EditorView, actionId: FormattingActionId) {
@@ -102,20 +104,41 @@ export default function Editor({
   }, []);
 
   const handleChange = useCallback((view: EditorView) => {
-    setContent(view.state.doc.toString());
+    if (currentModeRef.current === "preview") {
+      setContent(view.state.doc.toString());
+    }
   }, []);
+
+  const handleModeChange = useCallback(
+    (nextMode: "edit" | "preview") => {
+      if (nextMode === "preview" && editorView) {
+        setContent(editorView.state.doc.toString());
+      }
+      setMode(nextMode);
+    },
+    [editorView],
+  );
+
+  const previewHtml = useMemo(
+    () => (currentMode === "preview" ? sanitizeMarkdownPreview(content) : ""),
+    [content, currentMode],
+  );
 
   const updateSelectionToolbar = useCallback((view: EditorView) => {
     const selection = view.state.selection.main;
     if (readOnly || currentModeRef.current !== "edit" || selection.empty || !container) {
-      setSelectionToolbar({ open: false, left: 0, top: 0 });
+      setSelectionToolbar((prev) =>
+        prev.open ? { open: false, left: 0, top: 0 } : prev,
+      );
       return;
     }
 
     const start = view.coordsAtPos(selection.from);
     const end = view.coordsAtPos(selection.to);
     if (!start || !end) {
-      setSelectionToolbar({ open: false, left: 0, top: 0 });
+      setSelectionToolbar((prev) =>
+        prev.open ? { open: false, left: 0, top: 0 } : prev,
+      );
       return;
     }
 
@@ -123,11 +146,11 @@ export default function Editor({
     const left = ((start.left + end.right) / 2) - bounds.left;
     const top = Math.max(8, Math.min(start.top, end.top) - bounds.top - 44);
 
-    setSelectionToolbar({
-      open: true,
-      left,
-      top,
-    });
+    setSelectionToolbar((prev) =>
+      prev.open && prev.left === left && prev.top === top
+        ? prev
+        : { open: true, left, top },
+    );
   }, [container, readOnly]);
 
   const updateListener = useMemo(() => {
@@ -216,7 +239,7 @@ export default function Editor({
           mode={currentMode}
           readOnly={readOnly}
           collabStatus={collabStatus}
-          onModeChange={setMode}
+          onModeChange={handleModeChange}
           onToolbarAction={runToolbarAction}
         />
       )}
@@ -224,7 +247,7 @@ export default function Editor({
       {currentMode === "preview" && (
         <div
           className="prose prose-sm dark:prose-invert prose-headings:font-heading mx-auto w-full max-w-3xl flex-1 overflow-y-auto bg-card p-8"
-          dangerouslySetInnerHTML={{ __html: sanitizeMarkdownPreview(content) }}
+          dangerouslySetInnerHTML={{ __html: previewHtml }}
         />
       )}
       <div
