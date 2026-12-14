@@ -1,9 +1,9 @@
 use actix_cors::Cors;
-use actix_web::{App, HttpServer, dev::ServiceRequest, web};
+use actix_web::{App, HttpMessage, HttpServer, dev::ServiceRequest, web};
 use collab_core::DocStore;
 use dal::{ScyllaDescriptor, postgres_txs::SqlxPostGresDescriptor};
 use dashmap::DashMap;
-use sqlx::PgPool;
+use sqlx::postgres::PgPoolOptions;
 use std::env;
 use tokio::time::{Duration, interval};
 use tracing_actix_web::{DefaultRootSpanBuilder, RootSpanBuilder, TracingLogger};
@@ -15,15 +15,15 @@ impl RootSpanBuilder for AppRootSpanBuilder {
     fn on_request_start(request: &ServiceRequest) -> tracing::Span {
         let span = DefaultRootSpanBuilder::on_request_start(request);
 
-        if let Some(user_id) = request
+        if let Some(claims) = request
             .headers()
             .get("Authorization")
             .and_then(|v| v.to_str().ok())
             .and_then(|h| h.strip_prefix("Bearer "))
             .and_then(|token| auth_core::jwt::verify_jwt(token).ok())
-            .map(|claims| claims.sub.to_string())
         {
-            span.record("user_id", user_id);
+            span.record("user_id", tracing::field::display(claims.sub));
+            request.extensions_mut().insert(claims);
         }
 
         span
@@ -39,26 +39,27 @@ impl RootSpanBuilder for AppRootSpanBuilder {
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let env_filter =
+        EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
     tracing_subscriber::fmt()
         .json()
-        .with_env_filter(
-            EnvFilter::from_default_env()
-                .add_directive("ingress=debug".parse()?)
-                .add_directive("auth_core=debug".parse()?)
-                .add_directive("auth_networking=debug".parse()?)
-                .add_directive("documents_core=debug".parse()?)
-                .add_directive("documents_networking=debug".parse()?)
-                .add_directive("collab_core=debug".parse()?)
-                .add_directive("collab_networking=debug".parse()?),
-        )
+        .with_env_filter(env_filter)
         .with_target(true)
         .init();
 
     let database_url = env::var("DATABASE_URL")
         .unwrap_or_else(|_| "postgres://drafthouse:drafthouse@localhost:5432/drafthouse".into());
+    let pg_max_connections: u32 = env::var("PG_MAX_CONNECTIONS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(50);
 
-    let pool = PgPool::connect(&database_url).await?;
-    tracing::info!("Connected to Postgres");
+    let pool = PgPoolOptions::new()
+        .max_connections(pg_max_connections)
+        .min_connections(5)
+        .connect(&database_url)
+        .await?;
+    tracing::info!(max_connections = pg_max_connections, "Connected to Postgres");
 
     let pg_dal = web::Data::new(SqlxPostGresDescriptor { pool });
 

@@ -1,8 +1,11 @@
-use actix_web::HttpRequest;
+use actix_web::{HttpMessage, HttpRequest};
 use kernel::JwtClaims;
 use utils::errors::{NanoServiceError, NanoServiceErrorStatus};
 
 pub async fn extract_jwt(req: &HttpRequest) -> Result<JwtClaims, NanoServiceError> {
+    if let Some(claims) = req.extensions().get::<JwtClaims>() {
+        return Ok(claims.clone());
+    }
     let auth_header = req
         .headers()
         .get("Authorization")
