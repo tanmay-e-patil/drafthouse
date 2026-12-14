@@ -148,6 +148,7 @@ where
             })
             .is_some()
         {
+            room.projection_notify().notify_one();
             tracing::info!(doc_id = %doc_id, "evicted idle room after flushing snapshot");
         }
     }

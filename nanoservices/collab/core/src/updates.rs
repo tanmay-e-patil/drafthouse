@@ -12,6 +12,7 @@ use crate::{
 };
 
 const MAX_WAL_BATCH_OPS: usize = 64;
+const MAX_WAL_BATCH_BYTES: usize = 256 * 1024;
 
 const SIZE_ESTIMATE_HEADROOM: usize = 64;
 
@@ -100,7 +101,7 @@ where
                 early_result = Some(res);
                 return;
             }
-            let batch = room.drain_pending_wal_ops(MAX_WAL_BATCH_OPS);
+            let batch = room.drain_pending_wal_ops(MAX_WAL_BATCH_OPS, MAX_WAL_BATCH_BYTES);
             if batch.is_empty() {
                 break;
             }

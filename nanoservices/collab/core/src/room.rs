@@ -94,6 +94,7 @@ pub struct DocRoom {
     projection_dirty: AtomicBool,
     projection_worker_started: AtomicBool,
     projection_notify: Arc<Notify>,
+    snapshot_in_flight: AtomicBool,
     /// Broadcast channel: all WS sessions in this room subscribe.
     pub tx: broadcast::Sender<Bytes>,
     /// Authorization changes are separate from protocol payloads so sessions
@@ -128,6 +129,7 @@ impl DocRoom {
             projection_dirty: AtomicBool::new(false),
             projection_worker_started: AtomicBool::new(false),
             projection_notify: Arc::new(Notify::new()),
+            snapshot_in_flight: AtomicBool::new(false),
             tx,
             access_tx,
         }
@@ -189,6 +191,16 @@ impl DocRoom {
         &self.projection_notify
     }
 
+    pub fn try_begin_snapshot(&self) -> bool {
+        self.snapshot_in_flight
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+    }
+
+    pub fn finish_snapshot(&self) {
+        self.snapshot_in_flight.store(false, Ordering::Release);
+    }
+
     pub async fn ensure_initialized<E, F, Fut>(&self, initialize: F) -> Result<(), E>
     where
         F: FnOnce() -> Fut,
@@ -216,12 +228,23 @@ impl DocRoom {
             .push(op);
     }
 
-    pub fn drain_pending_wal_ops(&self, max_batch: usize) -> Vec<PendingWalOp> {
+    pub fn drain_pending_wal_ops(&self, max_ops: usize, max_bytes: usize) -> Vec<PendingWalOp> {
         let mut queue = self
             .wal_queue
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        let take = queue.len().min(max_batch);
+        let mut take = 0usize;
+        let mut bytes = 0usize;
+        for op in queue.iter() {
+            if take >= max_ops {
+                break;
+            }
+            if take > 0 && bytes.saturating_add(op.update_bytes.len()) > max_bytes {
+                break;
+            }
+            bytes = bytes.saturating_add(op.update_bytes.len());
+            take += 1;
+        }
         queue.drain(..take).collect()
     }
 
@@ -263,6 +286,7 @@ impl DocRoom {
                 .last_empty_at
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner) = Some(Instant::now());
+            self.projection_notify.notify_one();
         }
     }
 

@@ -32,18 +32,26 @@ where
     if !room.try_start_projection_worker() {
         return;
     }
-    let room = Arc::clone(room);
+    let weak_room = Arc::downgrade(room);
     let notify = Arc::clone(room.projection_notify());
     tokio::spawn(async move {
         loop {
             notify.notified().await;
+            let Some(room) = weak_room.upgrade() else {
+                break;
+            };
             if room.is_closed() {
                 break;
             }
-            // Coalesce burst edits before extracting full plaintext and writing to Postgres.
             if room.connection_count() > 0 {
+                drop(room);
                 tokio::time::sleep(PROJECTION_COALESCE_INTERVAL).await;
+            } else {
+                drop(room);
             }
+            let Some(room) = weak_room.upgrade() else {
+                break;
+            };
             if !room.take_projection_dirty() {
                 continue;
             }
@@ -61,6 +69,8 @@ where
                 .await
             {
                 tracing::warn!(doc_id = %doc_id, sequence, %error, "content projection failed");
+                // Keep dirty so a subsequent edit or disconnect retries projection.
+                room.mark_projection_dirty();
             }
         }
     });
@@ -344,12 +354,13 @@ where
                     ensure_projection_worker(room, meta.doc_id, projection.clone());
                     room.mark_projection_dirty();
 
-                    if room.should_snapshot() {
+                    if room.should_snapshot() && room.try_begin_snapshot() {
                         let dal = dal.clone();
                         let room = Arc::clone(room);
                         let doc_id = meta.doc_id;
                         tokio::spawn(async move {
                             persist_snapshot(&dal, doc_id, &room).await;
+                            room.finish_snapshot();
                         });
                     }
                     true

@@ -119,6 +119,12 @@ export default function Editor({
     [editorView],
   );
 
+  useEffect(() => {
+    if (currentMode === "preview" && editorView) {
+      setContent(editorView.state.doc.toString());
+    }
+  }, [currentMode, editorView]);
+
   const previewHtml = useMemo(
     () => (currentMode === "preview" ? sanitizeMarkdownPreview(content) : ""),
     [content, currentMode],
