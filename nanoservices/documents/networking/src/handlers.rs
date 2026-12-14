@@ -2,8 +2,9 @@ use actix_web::{HttpRequest, HttpResponse, web};
 use collab_core::{DocStore, awareness_last_active_to_datetime};
 use dal::postgres_txs::SqlxPostGresDescriptor;
 use kernel::{
-    CreateDocumentRequest, CreateInviteLinkRequest, DocumentCursor, DocumentPresencePeer,
-    DocumentPresenceResponse, UpdateDocumentRequest, UpdateMemberRoleRequest,
+    CreateDocumentRequest, CreateInviteLinkRequest, DocumentContentResponse, DocumentCursor,
+    DocumentPresencePeer, DocumentPresenceResponse, MemberRole, UpdateDocumentRequest,
+    UpdateMemberRoleRequest, WsTicketResponse,
 };
 use utils::errors::{NanoServiceError, NanoServiceErrorStatus};
 use uuid::Uuid;
@@ -75,9 +76,49 @@ pub async fn get_document(
 ) -> Result<HttpResponse, NanoServiceError> {
     let dal = get_dal(&req)?;
     let claims = crate::middleware::extract_optional_verified_jwt(&req).await?;
-    let (doc, role) =
-        documents_core::resolve_document_access(dal, *path, claims.map(|c| c.sub)).await?;
+    let user_id = claims.map(|c| c.sub);
+    let (doc, member_role) = dal
+        .get_document_with_member_role(*path, user_id)
+        .await?
+        .ok_or_else(|| {
+            NanoServiceError::new("Document not found", NanoServiceErrorStatus::NotFound)
+        })?;
+    let role = resolve_role_from_row(doc.owner_id, doc.is_public, user_id, member_role)?;
     Ok(HttpResponse::Ok().json(DocumentResponse::from_doc(doc, role.as_response_role())))
+}
+
+fn resolve_role_from_row(
+    owner_id: Uuid,
+    is_public: bool,
+    user_id: Option<Uuid>,
+    member_role: Option<MemberRole>,
+) -> Result<documents_core::DocumentAccessRole, NanoServiceError> {
+    if let Some(uid) = user_id {
+        if owner_id == uid {
+            return Ok(documents_core::DocumentAccessRole::Owner);
+        }
+        if let Some(mr) = member_role {
+            return Ok(match mr {
+                MemberRole::Editor => documents_core::DocumentAccessRole::Editor,
+                MemberRole::Viewer => documents_core::DocumentAccessRole::Viewer,
+            });
+        }
+    }
+    if is_public {
+        return Ok(documents_core::DocumentAccessRole::PublicViewer);
+    }
+    let (message, status) = if user_id.is_some() {
+        (
+            "You do not have access to this document",
+            NanoServiceErrorStatus::Forbidden,
+        )
+    } else {
+        (
+            "Authentication required to access this document",
+            NanoServiceErrorStatus::Unauthorized,
+        )
+    };
+    Err(NanoServiceError::new(message, status))
 }
 
 pub async fn update_document(
@@ -88,8 +129,30 @@ pub async fn update_document(
     let dal = get_dal(&req)?;
     let claims = crate::middleware::extract_verified_jwt(&req).await?;
     tracing::debug!(user_id = %claims.sub, "update_document");
-    let doc = documents_core::update_document(dal, *path, claims.sub, &body).await?;
-    Ok(HttpResponse::Ok().json(doc))
+    let doc_id = *path;
+    let title = body.title.as_ref().map(|t| t.trim().to_string());
+    let updated = match dal
+        .update_document_if_owner(doc_id, claims.sub, title, body.is_public)
+        .await?
+    {
+        Some(doc) => doc,
+        None => {
+            // Distinguish 404 NotFound from 403 Forbidden only on the error path.
+            let _ = documents_core::get_document(dal, doc_id).await?;
+            return Err(NanoServiceError::new(
+                "Only the document owner can update it",
+                NanoServiceErrorStatus::Forbidden,
+            ));
+        }
+    };
+
+    documents_core::publish_document_update_events(
+        &updated,
+        body.title.is_some(),
+        body.is_public.is_some(),
+    );
+
+    Ok(HttpResponse::Ok().json(updated))
 }
 
 pub async fn delete_document(
@@ -176,8 +239,17 @@ pub async fn get_document_content(
 ) -> Result<HttpResponse, NanoServiceError> {
     let dal = get_dal(&req)?;
     let claims = crate::middleware::extract_optional_verified_jwt(&req).await?;
-    let result = documents_core::get_document_content(dal, *path, claims.map(|c| c.sub)).await?;
-    Ok(HttpResponse::Ok().json(result))
+    let user_id = claims.map(|c| c.sub);
+    let row = dal
+        .get_document_content_with_access(*path, user_id)
+        .await?
+        .ok_or_else(|| {
+            NanoServiceError::new("Document not found", NanoServiceErrorStatus::NotFound)
+        })?;
+    let _ = resolve_role_from_row(row.owner_id, row.is_public, user_id, row.member_role)?;
+    Ok(HttpResponse::Ok().json(DocumentContentResponse {
+        content: row.content.unwrap_or_default(),
+    }))
 }
 
 pub async fn issue_ws_ticket(
@@ -186,9 +258,21 @@ pub async fn issue_ws_ticket(
 ) -> Result<HttpResponse, NanoServiceError> {
     let dal = get_dal(&req)?;
     let claims = crate::middleware::extract_verified_jwt(&req).await?;
-    tracing::debug!(user_id = %claims.sub, doc_id = %path, "issue_ws_ticket");
-    let resp = documents_core::issue_ws_ticket(dal, *path, claims.sub).await?;
-    Ok(HttpResponse::Created().json(resp))
+    let doc_id = *path;
+    tracing::debug!(user_id = %claims.sub, doc_id = %doc_id, "issue_ws_ticket");
+    let (doc, member_role) = dal
+        .get_document_with_member_role(doc_id, Some(claims.sub))
+        .await?
+        .ok_or_else(|| {
+            NanoServiceError::new("Document not found", NanoServiceErrorStatus::NotFound)
+        })?;
+    let role = resolve_role_from_row(doc.owner_id, doc.is_public, Some(claims.sub), member_role)?;
+    let readonly = !matches!(
+        role,
+        documents_core::DocumentAccessRole::Owner | documents_core::DocumentAccessRole::Editor
+    );
+    let ticket = auth_core::ws_capability::create_ws_capability(claims.sub, doc_id, readonly)?;
+    Ok(HttpResponse::Created().json(WsTicketResponse { ticket }))
 }
 
 pub async fn create_invite_link(

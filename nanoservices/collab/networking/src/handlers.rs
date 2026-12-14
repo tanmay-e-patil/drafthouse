@@ -7,7 +7,7 @@ use collab_core::{
     encode_sync_step1, encode_sync_step2, encode_update,
 };
 use dal::{
-    DeleteSnapshot, GetDocumentById, GetDocumentContent, GetDocumentMember, ProjectDocumentContent,
+    DeleteSnapshot, GetDocumentById, GetDocumentContent, ProjectDocumentContent,
     ReadLatestSnapshot, ScyllaDescriptor, WriteOp, WriteSnapshot,
     postgres_txs::SqlxPostGresDescriptor,
 };
@@ -112,22 +112,18 @@ pub async fn ws_handler(
             return Ok(HttpResponse::Unauthorized().body("Ticket doc mismatch"));
         }
 
-        let doc = pg_dal
-            .get_document_by_id(doc_id)
+        let Some((doc, member_role)) = pg_dal
+            .get_document_with_member_role(doc_id, Some(claims.sub))
             .await
-            .map_err(|e| actix_web::error::ErrorInternalServerError(e.to_string()))?;
-        let Some(doc) = doc else {
+            .map_err(|e| actix_web::error::ErrorInternalServerError(e.to_string()))?
+        else {
             return Ok(HttpResponse::NotFound().body("Document not found"));
         };
 
         let currently_readonly = if doc.owner_id == claims.sub {
             false
-        } else if let Some(member) = pg_dal
-            .get_document_member(doc_id, claims.sub)
-            .await
-            .map_err(|e| actix_web::error::ErrorInternalServerError(e.to_string()))?
-        {
-            matches!(member.role, kernel::MemberRole::Viewer)
+        } else if let Some(role) = member_role {
+            matches!(role, kernel::MemberRole::Viewer)
         } else if doc.is_public {
             true
         } else {

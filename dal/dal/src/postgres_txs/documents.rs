@@ -84,17 +84,23 @@ async fn list_documents_by_owner(
 ) -> Result<Vec<Document>, NanoServiceError> {
     let rows = if let Some(cursor) = cursor {
         sqlx::query_as::<_, Document>(
-            "SELECT d.id, d.owner_id, d.title, d.is_public, d.created_at, d.updated_at
-             FROM documents d
-             WHERE (
-               d.owner_id = $1
-               OR EXISTS (
-                 SELECT 1 FROM document_members dm
-                 WHERE dm.doc_id = d.id AND dm.user_id = $1
-               )
-             )
-             AND (d.updated_at, d.id) < ($2, $3)
-             ORDER BY d.updated_at DESC, d.id DESC
+            "SELECT id, owner_id, title, is_public, created_at, updated_at FROM (
+               (SELECT d.id, d.owner_id, d.title, d.is_public, d.created_at, d.updated_at
+                FROM documents d
+                WHERE d.owner_id = $1
+                  AND (d.updated_at, d.id) < ($2, $3)
+                ORDER BY d.updated_at DESC, d.id DESC
+                LIMIT $4)
+               UNION
+               (SELECT d.id, d.owner_id, d.title, d.is_public, d.created_at, d.updated_at
+                FROM documents d
+                JOIN document_members dm ON dm.doc_id = d.id
+                WHERE dm.user_id = $1
+                  AND (d.updated_at, d.id) < ($2, $3)
+                ORDER BY d.updated_at DESC, d.id DESC
+                LIMIT $4)
+             ) AS combined
+             ORDER BY updated_at DESC, id DESC
              LIMIT $4",
         )
         .bind(owner_id)
@@ -105,14 +111,21 @@ async fn list_documents_by_owner(
         .await
     } else {
         sqlx::query_as::<_, Document>(
-            "SELECT d.id, d.owner_id, d.title, d.is_public, d.created_at, d.updated_at
-             FROM documents d
-             WHERE d.owner_id = $1
-             OR EXISTS (
-               SELECT 1 FROM document_members dm
-               WHERE dm.doc_id = d.id AND dm.user_id = $1
-             )
-             ORDER BY d.updated_at DESC, d.id DESC
+            "SELECT id, owner_id, title, is_public, created_at, updated_at FROM (
+               (SELECT d.id, d.owner_id, d.title, d.is_public, d.created_at, d.updated_at
+                FROM documents d
+                WHERE d.owner_id = $1
+                ORDER BY d.updated_at DESC, d.id DESC
+                LIMIT $2)
+               UNION
+               (SELECT d.id, d.owner_id, d.title, d.is_public, d.created_at, d.updated_at
+                FROM documents d
+                JOIN document_members dm ON dm.doc_id = d.id
+                WHERE dm.user_id = $1
+                ORDER BY d.updated_at DESC, d.id DESC
+                LIMIT $2)
+             ) AS combined
+             ORDER BY updated_at DESC, id DESC
              LIMIT $2",
         )
         .bind(owner_id)
@@ -579,4 +592,119 @@ async fn update_document_member_role(
     })?
     .ok_or_else(|| NanoServiceError::new("Member not found", NanoServiceErrorStatus::NotFound))?;
     Ok(row)
+}
+
+#[derive(sqlx::FromRow)]
+pub struct DocumentWithMemberRole {
+    pub id: uuid::Uuid,
+    pub owner_id: uuid::Uuid,
+    pub title: String,
+    pub is_public: bool,
+    pub created_at: chrono::DateTime<Utc>,
+    pub updated_at: chrono::DateTime<Utc>,
+    pub member_role: Option<MemberRole>,
+}
+
+impl From<DocumentWithMemberRole> for (Document, Option<MemberRole>) {
+    fn from(row: DocumentWithMemberRole) -> Self {
+        (
+            Document {
+                id: row.id,
+                owner_id: row.owner_id,
+                title: row.title,
+                is_public: row.is_public,
+                created_at: row.created_at,
+                updated_at: row.updated_at,
+            },
+            row.member_role,
+        )
+    }
+}
+
+#[derive(sqlx::FromRow)]
+pub struct DocumentContentWithAccess {
+    pub owner_id: uuid::Uuid,
+    pub is_public: bool,
+    pub content: Option<String>,
+    pub member_role: Option<MemberRole>,
+}
+
+impl SqlxPostGresDescriptor {
+    /// Single-round-trip document + optional member role lookup.
+    pub async fn get_document_with_member_role(
+        &self,
+        doc_id: uuid::Uuid,
+        user_id: Option<uuid::Uuid>,
+    ) -> Result<Option<(Document, Option<MemberRole>)>, NanoServiceError> {
+        let row = sqlx::query_as::<_, DocumentWithMemberRole>(
+            "SELECT d.id, d.owner_id, d.title, d.is_public, d.created_at, d.updated_at, dm.role AS member_role
+             FROM documents d
+             LEFT JOIN document_members dm ON dm.doc_id = d.id AND dm.user_id = $2
+             WHERE d.id = $1",
+        )
+        .bind(doc_id)
+        .bind(user_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| {
+            NanoServiceError::new(
+                format!("Failed to get document access: {e}"),
+                NanoServiceErrorStatus::InternalServerError,
+            )
+        })?;
+        Ok(row.map(Into::into))
+    }
+
+    /// Single-round-trip document content + access lookup.
+    pub async fn get_document_content_with_access(
+        &self,
+        doc_id: uuid::Uuid,
+        user_id: Option<uuid::Uuid>,
+    ) -> Result<Option<DocumentContentWithAccess>, NanoServiceError> {
+        sqlx::query_as::<_, DocumentContentWithAccess>(
+            "SELECT d.owner_id, d.is_public, d.content, dm.role AS member_role
+             FROM documents d
+             LEFT JOIN document_members dm ON dm.doc_id = d.id AND dm.user_id = $2
+             WHERE d.id = $1",
+        )
+        .bind(doc_id)
+        .bind(user_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| {
+            NanoServiceError::new(
+                format!("Failed to get document content: {e}"),
+                NanoServiceErrorStatus::InternalServerError,
+            )
+        })
+    }
+
+    /// Single-round-trip owner-checked document update. Returns `None` if doc does not exist
+    /// or is not owned by `owner_id`.
+    pub async fn update_document_if_owner(
+        &self,
+        id: uuid::Uuid,
+        owner_id: uuid::Uuid,
+        title: Option<String>,
+        is_public: Option<bool>,
+    ) -> Result<Option<Document>, NanoServiceError> {
+        sqlx::query_as::<_, Document>(
+            "UPDATE documents
+             SET title = COALESCE($3, title), is_public = COALESCE($4, is_public), updated_at = now()
+             WHERE id = $1 AND owner_id = $2
+             RETURNING id, owner_id, title, is_public, created_at, updated_at",
+        )
+        .bind(id)
+        .bind(owner_id)
+        .bind(&title)
+        .bind(is_public)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| {
+            NanoServiceError::new(
+                format!("Failed to update document: {e}"),
+                NanoServiceErrorStatus::InternalServerError,
+            )
+        })
+    }
 }

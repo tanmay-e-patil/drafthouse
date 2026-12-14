@@ -190,14 +190,24 @@ where
     let title = request.title.as_ref().map(|t| t.trim().to_string());
     let updated = dal.update_document(id, title, request.is_public).await?;
 
-    if request.title.is_some() {
+    publish_document_update_events(&updated, request.title.is_some(), request.is_public.is_some());
+
+    Ok(updated)
+}
+
+pub fn publish_document_update_events(
+    updated: &Document,
+    title_changed: bool,
+    visibility_changed: bool,
+) {
+    if title_changed {
         let event = TitleUpdated {
             doc_id: updated.id,
             title: updated.title.clone(),
         };
         publish_event!(event);
     }
-    if request.is_public.is_some() {
+    if visibility_changed {
         publish_event!(DocumentAccessChanged {
             doc_id: updated.id,
             change: DocumentAccessChange::Visibility {
@@ -205,8 +215,6 @@ where
             },
         });
     }
-
-    Ok(updated)
 }
 
 pub async fn delete_document<D>(
