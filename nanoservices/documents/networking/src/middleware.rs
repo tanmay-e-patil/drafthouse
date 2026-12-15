@@ -1,8 +1,12 @@
-use actix_web::HttpRequest;
+use actix_web::{HttpMessage, HttpRequest};
 use kernel::JwtClaims;
 use utils::errors::{NanoServiceError, NanoServiceErrorStatus};
 
 pub async fn extract_verified_jwt(req: &HttpRequest) -> Result<JwtClaims, NanoServiceError> {
+    if let Some(claims) = req.extensions().get::<JwtClaims>().cloned() {
+        auth_core::jwt::require_verified(&claims)?;
+        return Ok(claims);
+    }
     let auth_header = req
         .headers()
         .get("Authorization")

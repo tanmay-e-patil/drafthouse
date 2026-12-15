@@ -3,24 +3,78 @@ use bytes::Bytes;
 use collab_core::room::{AwarenessPeer, DocRoom, MAX_MSG_BYTES, get_or_create_room};
 use collab_core::snapshot::{persist_snapshot, restore_room};
 use collab_core::{
-    CollabMessage, DocStore, accept_update, decode_message, encode_full_sync_step2,
+    CollabMessage, DocStore, accept_update_batched, decode_message, encode_full_sync_step2,
     encode_sync_step1, encode_sync_step2, encode_update,
 };
 use dal::{
-    DeleteSnapshot, GetDocumentById, GetDocumentContent, GetDocumentMember, ProjectDocumentContent,
-    ReadLatestSnapshot, ScyllaDescriptor, WriteOp, WriteSnapshot,
+    DeleteSnapshot, GetDocumentById, GetDocumentContent, ProjectDocumentContent,
+    ReadLatestSnapshot, ScyllaDescriptor, WriteOpsBatch, WriteSnapshot,
     postgres_txs::SqlxPostGresDescriptor,
 };
 use futures_util::StreamExt;
 use serde::Deserialize;
 use serde_json::Value;
 use std::sync::{Arc, PoisonError};
+use std::time::Duration;
 use tracing::{info, warn};
 use utils::errors::NanoServiceErrorStatus;
 use uuid::Uuid;
 use yrs::sync::AwarenessUpdate;
 use yrs::updates::decoder::Decode;
-use yrs::{Text, Transact};
+use yrs::{GetString, Text, Transact};
+
+const PROJECTION_COALESCE_INTERVAL: Duration = Duration::from_millis(500);
+
+fn ensure_projection_worker<P>(room: &Arc<DocRoom>, doc_id: Uuid, projection: P)
+where
+    P: ProjectDocumentContent + Send + Sync + 'static,
+{
+    if !room.try_start_projection_worker() {
+        return;
+    }
+    let weak_room = Arc::downgrade(room);
+    let notify = Arc::clone(room.projection_notify());
+    tokio::spawn(async move {
+        loop {
+            notify.notified().await;
+            let Some(room) = weak_room.upgrade() else {
+                break;
+            };
+            if room.is_closed() {
+                break;
+            }
+            if room.connection_count() > 0 {
+                drop(room);
+                tokio::time::sleep(PROJECTION_COALESCE_INTERVAL).await;
+            } else {
+                drop(room);
+            }
+            let Some(room) = weak_room.upgrade() else {
+                break;
+            };
+            if !room.take_projection_dirty() {
+                continue;
+            }
+            if room.is_closed() {
+                break;
+            }
+            let sequence = room.current_sequence();
+            let content = {
+                let doc = room.doc.read().unwrap_or_else(PoisonError::into_inner);
+                doc.get_or_insert_text("content")
+                    .get_string(&doc.transact())
+            };
+            if let Err(error) = projection
+                .project_document_content(doc_id, content, sequence)
+                .await
+            {
+                tracing::warn!(doc_id = %doc_id, sequence, %error, "content projection failed");
+                // Keep dirty so a subsequent edit or disconnect retries projection.
+                room.mark_projection_dirty();
+            }
+        }
+    });
+}
 
 #[derive(Clone, Copy)]
 struct ConnectionMeta {
@@ -68,22 +122,18 @@ pub async fn ws_handler(
             return Ok(HttpResponse::Unauthorized().body("Ticket doc mismatch"));
         }
 
-        let doc = pg_dal
-            .get_document_by_id(doc_id)
+        let Some((doc, member_role)) = pg_dal
+            .get_document_with_member_role(doc_id, Some(claims.sub))
             .await
-            .map_err(|e| actix_web::error::ErrorInternalServerError(e.to_string()))?;
-        let Some(doc) = doc else {
+            .map_err(|e| actix_web::error::ErrorInternalServerError(e.to_string()))?
+        else {
             return Ok(HttpResponse::NotFound().body("Document not found"));
         };
 
         let currently_readonly = if doc.owner_id == claims.sub {
             false
-        } else if let Some(member) = pg_dal
-            .get_document_member(doc_id, claims.sub)
-            .await
-            .map_err(|e| actix_web::error::ErrorInternalServerError(e.to_string()))?
-        {
-            matches!(member.role, kernel::MemberRole::Viewer)
+        } else if let Some(role) = member_role {
+            matches!(role, kernel::MemberRole::Viewer)
         } else if doc.is_public {
             true
         } else {
@@ -266,14 +316,21 @@ pub async fn ws_handler(
 async fn handle_binary<D, P>(
     data: &[u8],
     meta: ConnectionMeta,
-    room: &DocRoom,
+    room: &Arc<DocRoom>,
     session: &mut actix_ws::Session,
     dal: &D,
     projection: &P,
 ) -> bool
 where
-    D: WriteOp + WriteSnapshot + ReadLatestSnapshot + DeleteSnapshot,
-    P: ProjectDocumentContent,
+    D: WriteOpsBatch
+        + WriteSnapshot
+        + ReadLatestSnapshot
+        + DeleteSnapshot
+        + Clone
+        + Send
+        + Sync
+        + 'static,
+    P: ProjectDocumentContent + Clone + Send + Sync + 'static,
 {
     match decode_message(data) {
         CollabMessage::SyncStep1(sv_bytes) => {
@@ -288,22 +345,23 @@ where
             if meta.is_readonly {
                 return true;
             }
-            match accept_update(
-                dal,
-                projection,
-                meta.doc_id,
-                meta.client_id,
-                room,
-                &update_bytes,
-            )
-            .await
+            match accept_update_batched(dal, meta.doc_id, meta.client_id, room, &update_bytes).await
             {
                 Ok(Some(accepted)) => {
                     let broadcast_msg = Bytes::from(encode_update(&accepted.data));
                     drop(room.tx.send(broadcast_msg));
 
-                    if room.should_snapshot() {
-                        persist_snapshot(dal, meta.doc_id, room).await;
+                    ensure_projection_worker(room, meta.doc_id, projection.clone());
+                    room.mark_projection_dirty();
+
+                    if room.should_snapshot() && room.try_begin_snapshot() {
+                        let dal = dal.clone();
+                        let room = Arc::clone(room);
+                        let doc_id = meta.doc_id;
+                        tokio::spawn(async move {
+                            persist_snapshot(&dal, doc_id, &room).await;
+                            room.finish_snapshot();
+                        });
                     }
                     true
                 }

@@ -52,6 +52,20 @@ pub fn verify_password(password: &str, hash: &str) -> Result<bool, NanoServiceEr
         .is_ok())
 }
 
+pub async fn verify_password_async(
+    password: String,
+    hash: String,
+) -> Result<bool, NanoServiceError> {
+    tokio::task::spawn_blocking(move || verify_password(&password, &hash))
+        .await
+        .map_err(|e| {
+            NanoServiceError::new(
+                format!("Password verification task failed: {e}"),
+                NanoServiceErrorStatus::InternalServerError,
+            )
+        })?
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

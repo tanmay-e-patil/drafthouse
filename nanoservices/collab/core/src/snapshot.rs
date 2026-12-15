@@ -81,6 +81,7 @@ where
             let doc = room.doc.read().unwrap_or_else(std::sync::PoisonError::into_inner);
             encode_snapshot(&doc)
         };
+        room.set_estimated_doc_bytes(data.len());
 
         let generation = room.next_snapshot_generation();
         let through_sequence = room.current_sequence();
@@ -147,6 +148,7 @@ where
             })
             .is_some()
         {
+            room.projection_notify().notify_one();
             tracing::info!(doc_id = %doc_id, "evicted idle room after flushing snapshot");
         }
     }

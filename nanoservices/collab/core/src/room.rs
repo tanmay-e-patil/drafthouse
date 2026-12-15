@@ -10,9 +10,16 @@ use std::{
         atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering},
     },
 };
-use tokio::sync::{Mutex as AsyncMutex, OnceCell, broadcast};
+use tokio::sync::{Mutex as AsyncMutex, Notify, OnceCell, broadcast, oneshot};
+use utils::errors::NanoServiceError;
 use uuid::Uuid;
 use yrs::Doc;
+
+pub struct PendingWalOp {
+    pub client_id: Uuid,
+    pub update_bytes: Vec<u8>,
+    pub reply: oneshot::Sender<Result<Option<crate::updates::AcceptedUpdate>, NanoServiceError>>,
+}
 
 pub const MAX_EDITORS: usize = 100;
 pub const MAX_DOC_BYTES: usize = 1_048_576; // 1 MB
@@ -24,6 +31,7 @@ pub const EVICTION_SWEEP_SECS: u64 = 60;
 pub const SNAPSHOT_RING_SIZE: i32 = 5;
 
 const BROADCAST_CAPACITY: usize = 256;
+pub const ESTIMATE_UNKNOWN: usize = usize::MAX;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AwarenessPeer {
@@ -76,9 +84,17 @@ pub struct DocRoom {
     awareness: Mutex<RoomAwareness>,
     initialization: OnceCell<()>,
     update_gate: AsyncMutex<()>,
+    wal_queue: Mutex<Vec<PendingWalOp>>,
     /// Set when the document is deleted; the room must accept no further
     /// durable writes so purged storage cannot be repopulated.
     closed: AtomicBool,
+    /// Conservative upper bound on encoded V1 state size (`ESTIMATE_UNKNOWN` until measured).
+    estimated_doc_bytes: AtomicUsize,
+    /// Coalescing background Postgres projection state.
+    projection_dirty: AtomicBool,
+    projection_worker_started: AtomicBool,
+    projection_notify: Arc<Notify>,
+    snapshot_in_flight: AtomicBool,
     /// Broadcast channel: all WS sessions in this room subscribe.
     pub tx: broadcast::Sender<Bytes>,
     /// Authorization changes are separate from protocol payloads so sessions
@@ -107,7 +123,13 @@ impl DocRoom {
             awareness: Mutex::new(RoomAwareness::default()),
             initialization: OnceCell::new(),
             update_gate: AsyncMutex::new(()),
+            wal_queue: Mutex::new(Vec::new()),
             closed: AtomicBool::new(false),
+            estimated_doc_bytes: AtomicUsize::new(ESTIMATE_UNKNOWN),
+            projection_dirty: AtomicBool::new(false),
+            projection_worker_started: AtomicBool::new(false),
+            projection_notify: Arc::new(Notify::new()),
+            snapshot_in_flight: AtomicBool::new(false),
             tx,
             access_tx,
         }
@@ -134,6 +156,51 @@ impl DocRoom {
         self.closed.load(Ordering::SeqCst)
     }
 
+    pub fn estimated_doc_bytes(&self) -> usize {
+        self.estimated_doc_bytes.load(Ordering::Relaxed)
+    }
+
+    pub fn set_estimated_doc_bytes(&self, bytes: usize) {
+        self.estimated_doc_bytes.store(bytes, Ordering::Relaxed);
+    }
+
+    pub fn add_estimated_doc_bytes(&self, delta: usize) {
+        let current = self.estimated_doc_bytes.load(Ordering::Relaxed);
+        if current != ESTIMATE_UNKNOWN {
+            self.estimated_doc_bytes
+                .store(current.saturating_add(delta), Ordering::Relaxed);
+        }
+    }
+
+    pub fn mark_projection_dirty(&self) {
+        self.projection_dirty.store(true, Ordering::Release);
+        self.projection_notify.notify_one();
+    }
+
+    pub fn take_projection_dirty(&self) -> bool {
+        self.projection_dirty.swap(false, Ordering::AcqRel)
+    }
+
+    pub fn try_start_projection_worker(&self) -> bool {
+        self.projection_worker_started
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+    }
+
+    pub fn projection_notify(&self) -> &Arc<Notify> {
+        &self.projection_notify
+    }
+
+    pub fn try_begin_snapshot(&self) -> bool {
+        self.snapshot_in_flight
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+    }
+
+    pub fn finish_snapshot(&self) {
+        self.snapshot_in_flight.store(false, Ordering::Release);
+    }
+
     pub async fn ensure_initialized<E, F, Fut>(&self, initialize: F) -> Result<(), E>
     where
         F: FnOnce() -> Fut,
@@ -152,6 +219,41 @@ impl DocRoom {
     {
         let _guard = self.update_gate.lock().await;
         update().await
+    }
+
+    pub fn push_pending_wal_op(&self, op: PendingWalOp) {
+        self.wal_queue
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(op);
+    }
+
+    pub fn drain_pending_wal_ops(&self, max_ops: usize, max_bytes: usize) -> Vec<PendingWalOp> {
+        let mut queue = self
+            .wal_queue
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let mut take = 0usize;
+        let mut bytes = 0usize;
+        for op in queue.iter() {
+            if take >= max_ops {
+                break;
+            }
+            if take > 0 && bytes.saturating_add(op.update_bytes.len()) > max_bytes {
+                break;
+            }
+            bytes = bytes.saturating_add(op.update_bytes.len());
+            take += 1;
+        }
+        queue.drain(..take).collect()
+    }
+
+    pub fn has_pending_wal_ops(&self) -> bool {
+        !self
+            .wal_queue
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_empty()
     }
 
     /// Returns true if the connection was accepted (under the 100-editor cap).
@@ -184,6 +286,7 @@ impl DocRoom {
                 .last_empty_at
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner) = Some(Instant::now());
+            self.projection_notify.notify_one();
         }
     }
 
@@ -392,6 +495,9 @@ pub fn awareness_last_active_to_datetime(last_active_ms: i64) -> Option<DateTime
 pub type DocStore = DashMap<Uuid, Arc<DocRoom>>;
 
 pub fn get_or_create_room(store: &DocStore, doc_id: Uuid) -> Arc<DocRoom> {
+    if let Some(existing) = store.get(&doc_id) {
+        return Arc::clone(existing.value());
+    }
     store
         .entry(doc_id)
         .or_insert_with(|| {

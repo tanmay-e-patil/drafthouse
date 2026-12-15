@@ -2,17 +2,39 @@ use chrono::Utc;
 use jsonwebtoken::{DecodingKey, EncodingKey, Header, Validation};
 use kernel::JwtClaims;
 use std::env;
+use std::sync::OnceLock;
 use utils::errors::{NanoServiceError, NanoServiceErrorStatus};
 
-pub(crate) fn jwt_secret() -> String {
-    env::var("JWT_SECRET").unwrap_or_else(|_| "dev-secret-change-in-production".into())
+pub(crate) fn jwt_secret() -> &'static str {
+    static SECRET: OnceLock<String> = OnceLock::new();
+    SECRET.get_or_init(|| {
+        env::var("JWT_SECRET").unwrap_or_else(|_| "dev-secret-change-in-production".into())
+    })
+}
+
+pub(crate) fn encoding_key() -> &'static EncodingKey {
+    static KEY: OnceLock<EncodingKey> = OnceLock::new();
+    KEY.get_or_init(|| EncodingKey::from_secret(jwt_secret().as_bytes()))
+}
+
+pub(crate) fn decoding_key() -> &'static DecodingKey {
+    static KEY: OnceLock<DecodingKey> = OnceLock::new();
+    KEY.get_or_init(|| DecodingKey::from_secret(jwt_secret().as_bytes()))
+}
+
+pub(crate) fn default_validation() -> &'static Validation {
+    static VALIDATION: OnceLock<Validation> = OnceLock::new();
+    VALIDATION.get_or_init(Validation::default)
 }
 
 fn jwt_expiry_secs() -> usize {
-    env::var("JWT_EXPIRY_SECS")
-        .ok()
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(900)
+    static EXPIRY: OnceLock<usize> = OnceLock::new();
+    *EXPIRY.get_or_init(|| {
+        env::var("JWT_EXPIRY_SECS")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(900)
+    })
 }
 
 pub fn create_jwt(
@@ -37,12 +59,7 @@ pub fn create_jwt(
         iat,
     };
 
-    jsonwebtoken::encode(
-        &Header::default(),
-        &claims,
-        &EncodingKey::from_secret(jwt_secret().as_bytes()),
-    )
-    .map_err(|e| {
+    jsonwebtoken::encode(&Header::default(), &claims, encoding_key()).map_err(|e| {
         NanoServiceError::new(
             format!("Failed to create JWT: {}", e),
             NanoServiceErrorStatus::InternalServerError,
@@ -51,22 +68,17 @@ pub fn create_jwt(
 }
 
 pub fn verify_jwt(token: &str) -> Result<JwtClaims, NanoServiceError> {
-    let validation = Validation::default();
-    jsonwebtoken::decode::<JwtClaims>(
-        token,
-        &DecodingKey::from_secret(jwt_secret().as_bytes()),
-        &validation,
-    )
-    .map(|data| data.claims)
-    .map_err(|e| {
-        let status = match e.kind() {
-            jsonwebtoken::errors::ErrorKind::ExpiredSignature => {
-                NanoServiceErrorStatus::Unauthorized
-            }
-            _ => NanoServiceErrorStatus::Unauthorized,
-        };
-        NanoServiceError::new(format!("Invalid JWT: {}", e), status)
-    })
+    jsonwebtoken::decode::<JwtClaims>(token, decoding_key(), default_validation())
+        .map(|data| data.claims)
+        .map_err(|e| {
+            let status = match e.kind() {
+                jsonwebtoken::errors::ErrorKind::ExpiredSignature => {
+                    NanoServiceErrorStatus::Unauthorized
+                }
+                _ => NanoServiceErrorStatus::Unauthorized,
+            };
+            NanoServiceError::new(format!("Invalid JWT: {}", e), status)
+        })
 }
 
 pub fn require_verified(claims: &JwtClaims) -> Result<(), NanoServiceError> {

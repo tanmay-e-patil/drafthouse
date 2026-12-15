@@ -46,7 +46,9 @@ where
         ));
     }
 
-    if !password::verify_password(plain_password, &user.password_hash)? {
+    if !password::verify_password_async(plain_password.to_string(), user.password_hash.clone())
+        .await?
+    {
         tracing::warn!(user_id = %user.id, "login failed: invalid password");
         return Err(invalid_err());
     }

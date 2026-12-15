@@ -1,6 +1,7 @@
 use chrono::Utc;
-use jsonwebtoken::{DecodingKey, EncodingKey, Header, Validation};
+use jsonwebtoken::Header;
 use serde::{Deserialize, Serialize};
+use std::sync::OnceLock;
 use utils::errors::{NanoServiceError, NanoServiceErrorStatus};
 use uuid::Uuid;
 
@@ -16,10 +17,13 @@ pub struct WsCapabilityClaims {
 }
 
 fn ttl_secs() -> usize {
-    std::env::var("WS_CAPABILITY_TTL_SECS")
-        .ok()
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(DEFAULT_WS_CAPABILITY_TTL_SECS)
+    static TTL: OnceLock<usize> = OnceLock::new();
+    *TTL.get_or_init(|| {
+        std::env::var("WS_CAPABILITY_TTL_SECS")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(DEFAULT_WS_CAPABILITY_TTL_SECS)
+    })
 }
 
 pub fn create_ws_capability(
@@ -41,12 +45,7 @@ pub fn create_ws_capability(
         iat,
     };
 
-    jsonwebtoken::encode(
-        &Header::default(),
-        &claims,
-        &EncodingKey::from_secret(super::jwt::jwt_secret().as_bytes()),
-    )
-    .map_err(|e| {
+    jsonwebtoken::encode(&Header::default(), &claims, super::jwt::encoding_key()).map_err(|e| {
         NanoServiceError::new(
             format!("Failed to create WS capability: {}", e),
             NanoServiceErrorStatus::InternalServerError,
@@ -57,8 +56,8 @@ pub fn create_ws_capability(
 pub fn verify_ws_capability(token: &str) -> Result<WsCapabilityClaims, NanoServiceError> {
     jsonwebtoken::decode::<WsCapabilityClaims>(
         token,
-        &DecodingKey::from_secret(super::jwt::jwt_secret().as_bytes()),
-        &Validation::default(),
+        super::jwt::decoding_key(),
+        super::jwt::default_validation(),
     )
     .map(|data| data.claims)
     .map_err(|e| {
